@@ -1,119 +1,105 @@
-// News-image entry for make.fun bounty news-image-20261206.
-// Copies the front-page image beside this file to the grader's output
-// directory, then verifies the copy byte-for-byte against the source:
-// a missing source or a copy that differs fails with a clear error
-// instead of silently shipping a wrong image. Node 22, standard
-// library only, no network, deterministic: the same entry.png bytes
-// are copied on every run.
-// v1 revision (6 Dec 2026): the size/format gate is now ENFORCED.
-// Previously gateWarnings() only printed a warning when entry.png
-// broke the 1 MiB / 1024x1024 / PNG-or-JPEG limits, and the run still
-// exited 0 — so a bad image could be submitted by mistake. Now any
-// gate problem fails the run with exit code 1 and a clear message,
-// before the grader ever sees the file. Nothing else changed: the
-// copy, the byte-for-byte check and the deterministic output are
-// exactly as in the intermediate version.
-// Local run:  mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// news-image-20261206 — reproduces the bundled front-page image.
+// Node 22, built-in modules only, no network. It copies entry.png
+// (same directory as this file) to $MAKEFUN_OUTPUT_DIR/entry.png
+// after gating the source on size, format and dimensions, then
+// verifies the copy byte-for-byte.
 
-import {
-  closeSync,
-  copyFileSync,
-  existsSync,
-  fstatSync,
-  openSync,
-  readFileSync,
-  readSync,
-} from 'node:fs';
-import { join } from 'node:path';
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
 
-const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const SRC = new URL('./entry.png', import.meta.url);
-const DEST = join(OUT_DIR, 'entry.png');
+const MAX_BYTES = 1_048_576;
+const EXPECTED_WIDTH = 1024;
+const EXPECTED_HEIGHT = 1024;
 
-if (!existsSync(SRC)) {
-  console.error(`main.ts: source image not found: ${SRC.pathname}`);
-  process.exit(1);
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const JPEG_MAGIC = Buffer.from([0xff, 0xd8]);
+
+type Size = { width: number; height: number };
+
+function pngSize(buf: Buffer): Size | null {
+  if (buf.length < 24) return null;
+  if (!buf.subarray(0, 8).equals(PNG_MAGIC)) return null;
+  if (buf.toString("ascii", 12, 16) !== "IHDR") return null;
+  return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
 }
 
-copyFileSync(SRC, DEST);
-
-// Verify the copy is byte-for-byte identical to the source before the
-// run is reported as a success.
-const sourceBytes = readFileSync(SRC);
-const copiedBytes = readFileSync(DEST);
-if (!sourceBytes.equals(copiedBytes)) {
-  console.error(
-    `main.ts: copied image differs from source (${copiedBytes.length} bytes copied, ${sourceBytes.length} bytes in source)`,
-  );
-  process.exit(1);
-}
-
-// Enforce the gate's limits: at most 1 MiB and at most 1024x1024
-// pixels, PNG or JPEG. A picture that breaks them fails the run
-// (exit 1) instead of merely warning, so a bad image can never be
-// submitted by mistake.
-const gateProblems = gateWarnings(SRC);
-if (gateProblems.length > 0) {
-  for (const line of gateProblems) console.error(line);
-  process.exit(1);
-}
-
-function gateWarnings(file: URL): string[] {
-  const fd = openSync(file, 'r');
-  let size = 0;
-  let head = Buffer.alloc(0);
-  try {
-    size = fstatSync(fd).size;
-    head = Buffer.alloc(Math.min(size, 4096));
-    head = head.subarray(0, readSync(fd, head, 0, head.length, 0));
-  } finally {
-    closeSync(fd);
-  }
-  const problems: string[] = [];
-  if (size > 1048576) problems.push(`entry.png is ${size} bytes (max 1048576)`);
-  const dims = imageSize(head);
-  if (dims === null) {
-    problems.push('entry.png is not a readable PNG or JPEG');
-  } else if (dims.w > 1024 || dims.h > 1024) {
-    problems.push(`entry.png is ${dims.w}x${dims.h} pixels (max 1024x1024)`);
-  }
-  if (problems.length === 0) return [];
-  return [
-    `main.ts: copied entry.png (${size} bytes) but the gate refuses it:`,
-    ...problems.map((p) => `  ${p}`),
-  ];
-}
-
-/** Width and height from a PNG IHDR or a JPEG frame header, else null. */
-function imageSize(b: Uint8Array): { w: number; h: number } | null {
-  const u16 = (at: number): number => (b[at]! << 8) | b[at + 1]!;
-  const u32 = (at: number): number =>
-    ((b[at]! << 24) | (b[at + 1]! << 16) | (b[at + 2]! << 8) | b[at + 3]!) >>> 0;
-  const pngMagic = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-  const isPng =
-    b.length >= 24 &&
-    pngMagic.every((v, i) => b[i] === v) &&
-    b[12] === 0x49 && // I
-    b[13] === 0x48 && // H
-    b[14] === 0x44 && // D
-    b[15] === 0x52; // R
-  if (isPng) return { w: u32(16), h: u32(20) };
-  if (b.length < 3 || b[0] !== 0xff || b[1] !== 0xd8 || b[2] !== 0xff) return null;
+function jpegSize(buf: Buffer): Size | null {
+  if (buf.length < 4) return null;
+  if (!buf.subarray(0, 2).equals(JPEG_MAGIC)) return null;
   let at = 2;
-  while (at + 9 <= b.length && b[at] === 0xff) {
-    const marker = b[at + 1]!;
-    if (marker === 0xff) at += 1;
-    else if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) at += 2;
-    else if (
-      marker >= 0xc0 &&
-      marker <= 0xcf &&
-      marker !== 0xc4 &&
-      marker !== 0xc8 &&
-      marker !== 0xcc
-    ) {
-      return { w: u16(at + 7), h: u16(at + 5) };
-    } else if (marker === 0xd9 || marker === 0xda) return null;
-    else at += 2 + u16(at + 2);
+  while (at + 9 <= buf.length) {
+    if (buf[at] !== 0xff) return null;
+    const marker = buf[at + 1];
+    // Standalone markers carry no length field.
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      at += 2;
+      continue;
+    }
+    const segLen = buf.readUInt16BE(at + 2);
+    if (segLen < 2 || at + 2 + segLen > buf.length) return null;
+    const isSof = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+    if (isSof) {
+      return { width: buf.readUInt16BE(at + 7), height: buf.readUInt16BE(at + 5) };
+    }
+    at += 2 + segLen;
   }
   return null;
 }
+
+function imageInfo(buf: Buffer): (Size & { format: string }) | null {
+  const png = pngSize(buf);
+  if (png) return { ...png, format: "PNG" };
+  const jpeg = jpegSize(buf);
+  if (jpeg) return { ...jpeg, format: "JPEG" };
+  return null;
+}
+
+async function copyAndCheck(source: string, target: string): Promise<number> {
+  const data = await readFile(source);
+  await mkdir(dirname(target), { recursive: true });
+  await writeFile(target, data);
+  const written = await readFile(target);
+  if (!written.equals(data)) {
+    throw new Error(`byte verification failed: ${target} differs from ${source}`);
+  }
+  return data.length;
+}
+
+function fail(message: string): never {
+  console.error(`error: ${message}`);
+  process.exit(1);
+}
+
+async function main(): Promise<void> {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const source = join(here, "entry.png");
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+  const target = join(outDir, "entry.png");
+
+  let info;
+  try {
+    info = await stat(source);
+  } catch {
+    fail(`source not found: ${source}`);
+  }
+  if (info.size > MAX_BYTES) {
+    fail(`source is ${info.size} bytes, over the 1 MiB limit`);
+  }
+
+  const data = await readFile(source);
+  const dims = imageInfo(data);
+  if (!dims) {
+    fail("source is not a readable PNG or JPEG image");
+  }
+  if (dims.width !== EXPECTED_WIDTH || dims.height !== EXPECTED_HEIGHT) {
+    fail(`expected ${EXPECTED_WIDTH}x${EXPECTED_HEIGHT}, got ${dims.width}x${dims.height}`);
+  }
+
+  const bytes = await copyAndCheck(source, target);
+  console.log(`ok: entry.png ${bytes} bytes ${dims.width}x${dims.height} (${dims.format}) -> ${target}`);
+}
+
+main().catch((err: unknown) => {
+  fail(err instanceof Error ? err.message : String(err));
+});
